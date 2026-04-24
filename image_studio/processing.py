@@ -19,7 +19,7 @@ class ChannelSettings:
 
 
 @dataclass(slots=True)
-class PixelationSettings:
+class CropSettings:
     mask_width: int = 8
     mask_height: int = 8
 
@@ -87,25 +87,30 @@ def to_binary_black_white(image_rgb: np.ndarray, threshold: int) -> np.ndarray:
     return binary
 
 
-def pixelate_binary(image_binary: np.ndarray, settings: PixelationSettings) -> np.ndarray:
+def crop_with_mask(image: np.ndarray, settings: CropSettings) -> np.ndarray:
     mask_width = max(1, settings.mask_width)
     mask_height = max(1, settings.mask_height)
-    height, width = image_binary.shape
+    height, width = image.shape[:2]
     reduced_width = max(1, int(np.ceil(width / float(mask_width))))
     reduced_height = max(1, int(np.ceil(height / float(mask_height))))
 
     reduced = cv2.resize(
-        image_binary,
+        image,
         (reduced_width, reduced_height),
         interpolation=cv2.INTER_AREA,
     )
-    _, reduced = cv2.threshold(reduced, 127, 255, cv2.THRESH_BINARY)
 
     return cv2.resize(
         reduced,
         (width, height),
         interpolation=cv2.INTER_NEAREST,
     )
+
+
+def crop_binary(image_binary: np.ndarray, settings: CropSettings) -> np.ndarray:
+    cropped = crop_with_mask(image_binary, settings)
+    _, binary = cv2.threshold(cropped, 127, 255, cv2.THRESH_BINARY)
+    return binary
 
 
 def colorize_channel(channel: np.ndarray, channel_name: str) -> np.ndarray:

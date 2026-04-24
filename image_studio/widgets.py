@@ -3,9 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSlider, QStyle, QVBoxLayout, QWidget
 
 from .processing import ChannelSettings
 
@@ -107,14 +107,39 @@ class ImageCard(QFrame):
 class HistogramView(QWidget):
     def __init__(self, accent_color: str) -> None:
         super().__init__()
-        self.setMinimumHeight(150)
+        self.setMinimumHeight(210)
         self._accent = QColor(accent_color)
         self._base_histogram = np.zeros(256, dtype=np.float32)
         self._adjusted_histogram = np.zeros(256, dtype=np.float32)
+        self._view_min = 0.0
+        self._view_max = 255.0
+        self._view_count_min = 0.0
+        self._view_count_max: float | None = None
+        self._selection_start: QPointF | None = None
+        self._selection_end: QPointF | None = None
+        self._pan_start: QPointF | None = None
+        self._pan_start_min = 0.0
+        self._pan_start_max = 255.0
+        self._pan_start_count_min = 0.0
+        self._pan_start_count_max = 1.0
+        self.setMouseTracking(True)
+        self.setToolTip(
+            "Arrastra un rectangulo para ampliar. Rueda para zoom, boton derecho "
+            "para mover y doble clic para reiniciar."
+        )
 
     def set_histograms(self, base_histogram: np.ndarray, adjusted_histogram: np.ndarray) -> None:
         self._base_histogram = base_histogram
         self._adjusted_histogram = adjusted_histogram
+        self.update()
+
+    def reset_view(self) -> None:
+        self._view_min = 0.0
+        self._view_max = 255.0
+        self._view_count_min = 0.0
+        self._view_count_max = None
+        self._selection_start = None
+        self._selection_end = None
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -126,21 +151,16 @@ class HistogramView(QWidget):
         plot_rect = self._plot_rect()
 
         painter.fillRect(outer_rect, QColor("#241a12"))
-        painter.setPen(QPen(QColor("#8a6740"), 1))
-        painter.drawRect(QRectF(outer_rect))
 
-        max_value = max(
-            float(self._base_histogram.max()),
-            float(self._adjusted_histogram.max()),
-            1.0,
-        )
+        min_count, max_count = self._visible_count_range()
 
         self._draw_histogram(
             painter,
             plot_rect,
             self._base_histogram,
             QColor("#aa8b65"),
-            max_value,
+            min_count,
+            max_count,
             0.35,
         )
         self._draw_histogram(
@@ -148,10 +168,103 @@ class HistogramView(QWidget):
             plot_rect,
             self._adjusted_histogram,
             self._accent,
-            max_value,
+            min_count,
+            max_count,
             0.95,
         )
-        self._draw_axis_labels(painter, plot_rect)
+        self._draw_axis_labels(painter, plot_rect, min_count, max_count)
+        self._draw_selection(painter, plot_rect)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        plot_rect = self._plot_rect()
+        position = event.position()
+        if not plot_rect.contains(position):
+            return
+
+        if event.button() == Qt.MouseButton.LeftButton:
+            clipped = self._clipped_point(position, plot_rect)
+            self._selection_start = clipped
+            self._selection_end = clipped
+            self.update()
+            return
+
+        if event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
+            min_count, max_count = self._visible_count_range()
+            self._pan_start = position
+            self._pan_start_min = self._view_min
+            self._pan_start_max = self._view_max
+            self._pan_start_count_min = min_count
+            self._pan_start_count_max = max_count
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        plot_rect = self._plot_rect()
+
+        if self._selection_start is not None:
+            self._selection_end = self._clipped_point(event.position(), plot_rect)
+            self.update()
+            return
+
+        if self._pan_start is not None and event.buttons() & (
+            Qt.MouseButton.RightButton | Qt.MouseButton.MiddleButton
+        ):
+            span = self._pan_start_max - self._pan_start_min
+            count_span = self._pan_start_count_max - self._pan_start_count_min
+            if span >= 255.0 and self._view_count_max is None:
+                return
+            delta_x = event.position().x() - self._pan_start.x()
+            delta_y = event.position().y() - self._pan_start.y()
+            delta_value = delta_x / max(plot_rect.width(), 1.0) * span
+            delta_count = delta_y / max(plot_rect.height(), 1.0) * count_span
+            self._set_visible_range(
+                self._pan_start_min - delta_value,
+                self._pan_start_max - delta_value,
+                self._pan_start_count_min + delta_count,
+                self._pan_start_count_max + delta_count,
+            )
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._selection_start is not None:
+            plot_rect = self._plot_rect()
+            selection = self._selection_rect(plot_rect)
+            self._selection_start = None
+            self._selection_end = None
+
+            if selection.width() >= 6.0 and selection.height() >= 6.0:
+                start_value = self._x_to_value(selection.left(), plot_rect)
+                end_value = self._x_to_value(selection.right(), plot_rect)
+                min_count = self._y_to_count(selection.bottom(), plot_rect)
+                max_count = self._y_to_count(selection.top(), plot_rect)
+                self._set_visible_range(start_value, end_value, min_count, max_count)
+            else:
+                self.update()
+            return
+
+        if event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
+            self._pan_start = None
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if self._plot_rect().contains(event.position()):
+            self.reset_view()
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        plot_rect = self._plot_rect()
+        if not plot_rect.contains(event.position()):
+            return
+
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+
+        factor = 0.82 if delta > 0 else 1.22
+        center = self._x_to_value(event.position().x(), plot_rect)
+        count_center = self._y_to_count(event.position().y(), plot_rect)
+        min_count, max_count = self._visible_count_range()
+        new_min = center - (center - self._view_min) * factor
+        new_max = center + (self._view_max - center) * factor
+        new_count_min = count_center - (count_center - min_count) * factor
+        new_count_max = count_center + (max_count - count_center) * factor
+        self._set_visible_range(new_min, new_max, new_count_min, new_count_max)
+        event.accept()
 
     def _draw_histogram(
         self,
@@ -159,10 +272,12 @@ class HistogramView(QWidget):
         plot_rect: QRectF,
         histogram: np.ndarray,
         color: QColor,
-        max_value: float,
+        min_count: float,
+        max_count: float,
         opacity: float,
     ) -> None:
         painter.save()
+        painter.setClipRect(plot_rect)
         color = QColor(color)
         color.setAlphaF(opacity)
         pen = QPen(color, 1.6)
@@ -170,10 +285,14 @@ class HistogramView(QWidget):
 
         path = QPainterPath()
         path.moveTo(plot_rect.bottomLeft())
-        for value in range(256):
+        first_value = max(0, int(np.floor(self._view_min)))
+        last_value = min(255, int(np.ceil(self._view_max)))
+        for value in range(first_value, last_value + 1):
             x = self._value_to_x(value, plot_rect)
-            bar_height = (histogram[value] / max_value) * plot_rect.height()
-            path.lineTo(QPointF(x, plot_rect.bottom() - bar_height))
+            x = float(np.clip(x, plot_rect.left(), plot_rect.right()))
+            y = self._count_to_y(float(histogram[value]), plot_rect, min_count, max_count)
+            y = float(np.clip(y, plot_rect.top(), plot_rect.bottom()))
+            path.lineTo(QPointF(x, y))
         path.lineTo(plot_rect.bottomRight())
         path.closeSubpath()
 
@@ -183,22 +302,161 @@ class HistogramView(QWidget):
         painter.drawPath(path)
         painter.restore()
 
-    def _draw_axis_labels(self, painter: QPainter, plot_rect: QRectF) -> None:
+    def _draw_axis_labels(
+        self,
+        painter: QPainter,
+        plot_rect: QRectF,
+        min_count: float,
+        max_count: float,
+    ) -> None:
         painter.setPen(QColor("#ead8bd"))
         painter.drawText(
             QRectF(plot_rect.left(), plot_rect.bottom() + 2, 24, 16),
             Qt.AlignLeft,
-            "0",
+            str(int(round(self._view_min))),
         )
         painter.drawText(
             QRectF(plot_rect.right() - 24, plot_rect.bottom() + 2, 24, 16),
             Qt.AlignRight,
-            "255",
+            str(int(round(self._view_max))),
+        )
+        painter.drawText(
+            QRectF(plot_rect.left(), plot_rect.top() - 2, 72, 16),
+            Qt.AlignLeft | Qt.AlignTop,
+            str(int(round(max_count))),
+        )
+        if min_count > 0.0:
+            painter.drawText(
+                QRectF(plot_rect.right() - 72, plot_rect.top() - 2, 72, 16),
+                Qt.AlignRight | Qt.AlignTop,
+                str(int(round(min_count))),
+            )
+
+    def _draw_selection(self, painter: QPainter, plot_rect: QRectF) -> None:
+        if self._selection_start is None or self._selection_end is None:
+            return
+
+        selection_rect = self._selection_rect(plot_rect)
+        painter.fillRect(selection_rect, QColor(255, 250, 241, 58))
+        painter.setPen(QPen(QColor("#fffaf1"), 1))
+        painter.drawRect(selection_rect)
+
+    def _value_to_x(self, value: float, plot_rect: QRectF) -> float:
+        span = max(self._view_max - self._view_min, 1.0)
+        return plot_rect.left() + (plot_rect.width() * (value - self._view_min) / span)
+
+    def _x_to_value(self, position_x: float, plot_rect: QRectF) -> float:
+        ratio = (position_x - plot_rect.left()) / max(plot_rect.width(), 1.0)
+        return self._view_min + float(np.clip(ratio, 0.0, 1.0)) * (
+            self._view_max - self._view_min
         )
 
+    def _count_to_y(
+        self,
+        count: float,
+        plot_rect: QRectF,
+        min_count: float,
+        max_count: float,
+    ) -> float:
+        span = max(max_count - min_count, 1.0)
+        return plot_rect.bottom() - (plot_rect.height() * (count - min_count) / span)
+
+    def _y_to_count(self, position_y: float, plot_rect: QRectF) -> float:
+        min_count, max_count = self._visible_count_range()
+        ratio = (plot_rect.bottom() - position_y) / max(plot_rect.height(), 1.0)
+        return min_count + float(np.clip(ratio, 0.0, 1.0)) * (max_count - min_count)
+
+    def _set_visible_range(
+        self,
+        min_value: float,
+        max_value: float,
+        min_count: float,
+        max_count: float,
+    ) -> None:
+        min_value, max_value = sorted((float(min_value), float(max_value)))
+        span = max_value - min_value
+
+        full_count_max = self._histogram_max_for_range(min_value, max_value)
+        min_count, max_count = sorted((float(min_count), float(max_count)))
+        count_span = max_count - min_count
+
+        if span >= 255.0 and min_count <= 0.0 and max_count >= full_count_max:
+            self.reset_view()
+            return
+
+        min_span = 3.0
+        if span < min_span:
+            center = (min_value + max_value) / 2.0
+            min_value = center - (min_span / 2.0)
+            max_value = center + (min_span / 2.0)
+            span = min_span
+
+        if min_value < 0.0:
+            min_value = 0.0
+            max_value = span
+        if max_value > 255.0:
+            max_value = 255.0
+            min_value = 255.0 - span
+
+        count_span = max_count - min_count
+        min_count_span = max(1.0, full_count_max * 0.02)
+        if count_span < min_count_span:
+            center = (min_count + max_count) / 2.0
+            min_count = center - (min_count_span / 2.0)
+            max_count = center + (min_count_span / 2.0)
+            count_span = min_count_span
+
+        if min_count < 0.0:
+            max_count -= min_count
+            min_count = 0.0
+        if max_count > full_count_max:
+            min_count -= max_count - full_count_max
+            max_count = full_count_max
+        if count_span >= full_count_max:
+            min_count = 0.0
+            max_count = full_count_max
+        else:
+            min_count = max(0.0, min_count)
+            max_count = min(full_count_max, max_count)
+
+        self._view_min = max(0.0, min_value)
+        self._view_max = min(255.0, max_value)
+        self._view_count_min = min_count
+        self._view_count_max = max_count
+        self.update()
+
+    def _selection_rect(self, plot_rect: QRectF) -> QRectF:
+        if self._selection_start is None:
+            return QRectF()
+
+        end = self._selection_end or self._selection_start
+        start = self._clipped_point(self._selection_start, plot_rect)
+        end = self._clipped_point(end, plot_rect)
+        return QRectF(start, end).normalized()
+
     @staticmethod
-    def _value_to_x(value: int, plot_rect: QRectF) -> float:
-        return plot_rect.left() + (plot_rect.width() * value / 255.0)
+    def _clipped_point(point: QPointF, plot_rect: QRectF) -> QPointF:
+        return QPointF(
+            float(np.clip(point.x(), plot_rect.left(), plot_rect.right())),
+            float(np.clip(point.y(), plot_rect.top(), plot_rect.bottom())),
+        )
+
+    def _visible_count_range(self) -> tuple[float, float]:
+        return self._view_count_min, self._view_count_max or self._visible_histogram_max()
+
+    def _visible_histogram_max(self) -> float:
+        return self._histogram_max_for_range(self._view_min, self._view_max)
+
+    def _histogram_max_for_range(self, min_value: float, max_value: float) -> float:
+        first_value = max(0, int(np.floor(min_value)))
+        last_value = min(255, int(np.ceil(max_value))) + 1
+        base_visible = self._base_histogram[first_value:last_value]
+        adjusted_visible = self._adjusted_histogram[first_value:last_value]
+        return max(
+            float(base_visible.max()) if base_visible.size else 0.0,
+            float(adjusted_visible.max()) if adjusted_visible.size else 0.0,
+            1.0,
+        )
 
     def _plot_rect(self) -> QRectF:
         outer_rect = QRectF(self.rect().adjusted(4, 4, -4, -4))
@@ -224,15 +482,31 @@ class ChannelControlCard(QFrame):
         self._default_max = 255
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(9)
+
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
 
         title = QLabel(f"Histograma {channel_data['name']}")
         title.setObjectName("cardTitle")
-        layout.addWidget(title)
+        title_row.addWidget(title, 1)
+
+        self.reset_button = QPushButton()
+        self.reset_button.setObjectName("iconButton")
+        self.reset_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload)
+        )
+        self.reset_button.setIconSize(QSize(17, 17))
+        self.reset_button.setFixedSize(QSize(30, 30))
+        self.reset_button.setToolTip("Reiniciar canal")
+        self.reset_button.clicked.connect(lambda: self.reset_defaults())
+        title_row.addWidget(self.reset_button)
+        layout.addLayout(title_row)
 
         self.histogram_view = HistogramView(channel_data["color"])
-        layout.addWidget(self.histogram_view)
+        layout.addWidget(self.histogram_view, 1)
 
         self.min_row = self._build_slider_row("Min entrada", 0, 254, 0)
         self.max_row = self._build_slider_row("Max entrada", 1, 255, 255)
@@ -243,11 +517,6 @@ class ChannelControlCard(QFrame):
         self.info_label.setObjectName("caption")
         self.info_label.setWordWrap(True)
         layout.addWidget(self.info_label)
-
-        self.reset_button = QPushButton("Reset canal")
-        self.reset_button.setObjectName("secondaryButton")
-        self.reset_button.clicked.connect(self.reset_defaults)
-        layout.addWidget(self.reset_button)
 
         self.min_row.slider.valueChanged.connect(self._on_min_changed)
         self.max_row.slider.valueChanged.connect(self._on_max_changed)
@@ -266,6 +535,7 @@ class ChannelControlCard(QFrame):
         self.min_row.slider.blockSignals(False)
         self.max_row.slider.blockSignals(False)
         self._refresh_labels()
+        self.histogram_view.reset_view()
         if emit_change:
             self._emit_settings_changed()
 

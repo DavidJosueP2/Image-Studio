@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from time import perf_counter
 from pathlib import Path
 
 import numpy as np
@@ -22,13 +23,13 @@ from PySide6.QtWidgets import (
 
 from .processing import (
     ChannelSettings,
-    PixelationSettings,
+    CropSettings,
     apply_tonal_remap,
     colorize_channel,
     compute_histogram,
+    crop_with_mask,
     load_image_rgb,
     merge_rgb_channels,
-    pixelate_binary,
     save_image,
     split_rgb_channels,
     to_binary_black_white,
@@ -48,8 +49,9 @@ class ImageStudioWindow(QMainWindow):
         self.original_histograms: dict[str, np.ndarray] = {}
         self.modified_channels: dict[str, np.ndarray] = {}
         self.reconstructed_image: np.ndarray | None = None
+        self.masked_image: np.ndarray | None = None
         self.binary_image: np.ndarray | None = None
-        self.pixelated_image: np.ndarray | None = None
+        self.cropped_image: np.ndarray | None = None
         self._suspend_processing = False
 
         self.processing_timer = QTimer(self)
@@ -80,15 +82,20 @@ class ImageStudioWindow(QMainWindow):
         content_layout.setSpacing(12)
         self.scroll_area.setWidget(content)
 
-        self.original_card = ImageCard("Imagen original", minimum_height=260)
-        content_layout.addWidget(self.original_card)
+        top_images_row = QHBoxLayout()
+        top_images_row.setSpacing(12)
+        self.original_card = ImageCard("Imagen original", minimum_height=320)
+        self.reconstructed_card = ImageCard("Imagen reconstruida en color", minimum_height=320)
+        top_images_row.addWidget(self.original_card, 1)
+        top_images_row.addWidget(self.reconstructed_card, 1)
+        content_layout.addLayout(top_images_row)
 
         content_layout.addWidget(self._section_label("Canales RGB originales"))
         originals_row = QHBoxLayout()
         originals_row.setSpacing(12)
         self.original_channel_cards: dict[str, ImageCard] = {}
         for channel_key in ("R", "G", "B"):
-            card = ImageCard(f"Canal {CHANNEL_UI[channel_key]['name']}", minimum_height=150)
+            card = ImageCard(f"Canal {CHANNEL_UI[channel_key]['name']}", minimum_height=190)
             originals_row.addWidget(card, 1)
             self.original_channel_cards[channel_key] = card
         content_layout.addLayout(originals_row)
@@ -109,21 +116,18 @@ class ImageStudioWindow(QMainWindow):
         modified_row.setSpacing(12)
         self.modified_channel_cards: dict[str, ImageCard] = {}
         for channel_key in ("R", "G", "B"):
-            card = ImageCard(f"Canal {CHANNEL_UI[channel_key]['name']} ajustado", minimum_height=150)
+            card = ImageCard(f"Canal {CHANNEL_UI[channel_key]['name']} ajustado", minimum_height=190)
             modified_row.addWidget(card, 1)
             self.modified_channel_cards[channel_key] = card
         content_layout.addLayout(modified_row)
 
-        self.reconstructed_card = ImageCard("Imagen reconstruida en color", minimum_height=260)
-        content_layout.addWidget(self.reconstructed_card)
-
         content_layout.addWidget(self._section_label("Procesamiento posterior"))
         post_row = QHBoxLayout()
         post_row.setSpacing(12)
-        self.binary_card = ImageCard("Blanco y negro binario", minimum_height=190)
-        self.pixelated_card = ImageCard("Pixelada binaria", minimum_height=190)
+        self.cropped_card = ImageCard("Imagen recortada", minimum_height=240)
+        self.binary_card = ImageCard("Blanco y negro binario", minimum_height=240)
+        post_row.addWidget(self.cropped_card, 1)
         post_row.addWidget(self.binary_card, 1)
-        post_row.addWidget(self.pixelated_card, 1)
         content_layout.addLayout(post_row)
 
         self.side_panel = self._build_side_panel()
@@ -164,7 +168,7 @@ class ImageStudioWindow(QMainWindow):
         )
 
         layout.addWidget(self._separator())
-        layout.addWidget(self._section_label("Pixelacion"))
+        layout.addWidget(self._section_label("Recorte"))
 
         self.mask_width_slider, self.mask_width_value = self._create_side_slider(
             layout,
@@ -172,7 +176,7 @@ class ImageStudioWindow(QMainWindow):
             1,
             40,
             8,
-            self._on_pixelation_control_changed,
+            self._on_crop_control_changed,
         )
         self.mask_height_slider, self.mask_height_value = self._create_side_slider(
             layout,
@@ -180,7 +184,7 @@ class ImageStudioWindow(QMainWindow):
             1,
             40,
             8,
-            self._on_pixelation_control_changed,
+            self._on_crop_control_changed,
         )
 
         layout.addWidget(self._separator())
@@ -196,10 +200,10 @@ class ImageStudioWindow(QMainWindow):
         self.save_binary_button.setObjectName("secondaryButton")
         layout.addWidget(self.save_binary_button)
 
-        self.save_pixel_button = QPushButton("Guardar pixelada")
-        self.save_pixel_button.clicked.connect(lambda: self.save_variant("pixel"))
-        self.save_pixel_button.setObjectName("secondaryButton")
-        layout.addWidget(self.save_pixel_button)
+        self.save_crop_button = QPushButton("Guardar recortada")
+        self.save_crop_button.clicked.connect(lambda: self.save_variant("crop"))
+        self.save_crop_button.setObjectName("secondaryButton")
+        layout.addWidget(self.save_crop_button)
 
         layout.addWidget(self._separator())
         layout.addWidget(self._section_label("Estado"))
@@ -257,7 +261,7 @@ class ImageStudioWindow(QMainWindow):
             }
             #imageLabel {
                 background: #fffdf7;
-                border: 1px solid #d8c3a0;
+                border: none;
                 border-radius: 4px;
                 color: #76553a;
                 padding: 10px;
@@ -282,6 +286,15 @@ class ImageStudioWindow(QMainWindow):
                 color: #2f1d10;
             }
             #secondaryButton:hover {
+                background: #f3e6d2;
+            }
+            #iconButton {
+                background: transparent;
+                border: 1px solid #ceb58d;
+                border-radius: 4px;
+                padding: 0;
+            }
+            #iconButton:hover {
                 background: #f3e6d2;
             }
             #controlLabel {
@@ -316,7 +329,7 @@ class ImageStudioWindow(QMainWindow):
             self.reset_button,
             self.save_color_button,
             self.save_binary_button,
-            self.save_pixel_button,
+            self.save_crop_button,
             self.threshold_slider,
             self.mask_width_slider,
             self.mask_height_slider,
@@ -335,11 +348,11 @@ class ImageStudioWindow(QMainWindow):
         self.threshold_value.setText(str(self.threshold_slider.value()))
         self.schedule_processing("Actualizando imagen binaria...")
 
-    def _on_pixelation_control_changed(self, value: int) -> None:
+    def _on_crop_control_changed(self, value: int) -> None:
         del value
         self.mask_width_value.setText(str(self.mask_width_slider.value()))
         self.mask_height_value.setText(str(self.mask_height_slider.value()))
-        self.schedule_processing("Actualizando pixelacion...")
+        self.schedule_processing("Actualizando recorte...")
 
     def open_image(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
@@ -420,6 +433,7 @@ class ImageStudioWindow(QMainWindow):
         if self.original_image is None:
             return
 
+        start_time = perf_counter()
         self.modified_channels = {}
         for channel_key, channel in self.original_channels.items():
             settings = self.channel_controls[channel_key].current_settings()
@@ -445,34 +459,36 @@ class ImageStudioWindow(QMainWindow):
             )
 
         self.reconstructed_image = merge_rgb_channels(self.modified_channels)
-        self.binary_image = to_binary_black_white(
+        self.masked_image = crop_with_mask(
             self.reconstructed_image,
+            self.current_crop_settings(),
+        )
+        self.binary_image = to_binary_black_white(
+            self.masked_image,
             self.threshold_slider.value(),
         )
-        self.pixelated_image = pixelate_binary(
-            self.binary_image,
-            self.current_pixelation_settings(),
-        )
+        self.cropped_image = self.masked_image
 
         self.reconstructed_card.set_image(
             self.reconstructed_image,
             "Union de los tres canales tras el estiramiento de contraste.",
         )
+        self.cropped_card.set_image(
+            self.masked_image,
+            self._crop_caption(),
+        )
         self.binary_card.set_image(
             self.binary_image,
-            f"Imagen binaria real con umbral = {self.threshold_slider.value()}",
+            f"Resultado final: mascara aplicada y umbral = {self.threshold_slider.value()}",
         )
-        self.pixelated_card.set_image(
-            self.pixelated_image,
-            self._pixelation_caption(),
-        )
-        self.status_label.setText("Pipeline actualizado.")
+        elapsed_ms = (perf_counter() - start_time) * 1000.0
+        self.status_label.setText(f"Pipeline actualizado en {elapsed_ms:.1f} ms.")
 
     def save_variant(self, variant: str) -> None:
         image_map = {
             "color": self.reconstructed_image,
             "binary": self.binary_image,
-            "pixel": self.pixelated_image,
+            "crop": self.cropped_image,
         }
         image = image_map[variant]
         if image is None:
@@ -497,8 +513,8 @@ class ImageStudioWindow(QMainWindow):
 
         self.status_label.setText(f"Imagen guardada en {Path(file_path).name}")
 
-    def current_pixelation_settings(self) -> PixelationSettings:
-        return PixelationSettings(
+    def current_crop_settings(self) -> CropSettings:
+        return CropSettings(
             mask_width=self.mask_width_slider.value(),
             mask_height=self.mask_height_slider.value(),
         )
@@ -523,7 +539,7 @@ class ImageStudioWindow(QMainWindow):
         suffix = {
             "color": "_rgb_reconstruida.png",
             "binary": "_binaria.png",
-            "pixel": "_pixelada.png",
+            "crop": "_recortada.png",
         }[variant]
         directory = self.loaded_path.parent if self.loaded_path else Path.cwd()
         return directory / f"{base}{suffix}"
@@ -537,9 +553,9 @@ class ImageStudioWindow(QMainWindow):
             f"Salida {int(adjusted_channel.min())}-{int(adjusted_channel.max())}"
         )
 
-    def _pixelation_caption(self) -> str:
-        settings = self.current_pixelation_settings()
-        return f"Mascara espacial = {settings.mask_width} x {settings.mask_height}"
+    def _crop_caption(self) -> str:
+        settings = self.current_crop_settings()
+        return f"Mascara de recorte = {settings.mask_width} x {settings.mask_height}"
 
     @staticmethod
     def _section_label(text: str) -> QLabel:
